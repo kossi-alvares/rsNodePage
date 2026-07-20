@@ -142,6 +142,10 @@ async fn main() {
         "node destination: {APP_NAME}"
     );
 
+    if args.nodedest {
+        return;
+    }
+
     // --- Build the initial page/file index and register the destination ---
     let index = Arc::new(RwLock::new(PageIndex::scan(
         &config.pages_dir,

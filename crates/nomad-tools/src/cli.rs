@@ -30,6 +30,10 @@ pub struct Args {
     #[arg(long)]
     pub exampleconfig: bool,
 
+    /// Print node destination and exit.
+    #[arg(long)]
+    pub nodedest: bool,
+
     /// Increase verbosity (can be repeated).
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
