@@ -15,6 +15,22 @@ use crate::script;
 /// margin for the request/response msgpack envelope itself.
 const INLINE_REPLY_LIMIT: usize = 380;
 
+/// Micron page returned when the allow-list rejects a requester. Wording and
+/// approach follow NomadNet's own `DEFAULT_NOTALLOWED` (`nomadnet/Node.py`),
+/// which likewise answers denied requests with a page rather than dropping
+/// them — a drop leaves the requester waiting out its link timeout with no
+/// idea whether the node is refusing, missing the page, or simply gone.
+const NOTALLOWED_PAGE: &str = ">Request Not Allowed\n\nYou are not authorised to carry out the request.\n";
+
+/// Micron page returned when the requested path isn't in the index — either it
+/// never existed or it was removed between rescans.
+const NOTFOUND_PAGE: &str = ">Not Found\n\nThe requested path is not available on this node.\n";
+
+/// Micron page returned when an indexed entry exists but can't be read (for
+/// example deleted after the last rescan, mid-request).
+const UNAVAILABLE_PAGE: &str =
+    ">Temporarily Unavailable\n\nThe requested content could not be read on this node.\n";
+
 /// Builds the closure passed to `LinkManager::set_request_handler_ex`.
 ///
 /// `link_identities` is the map `LinkManager::link_identities_handle()`
@@ -42,7 +58,7 @@ pub fn build_request_handler(
                         link_id = hex::encode(link_id),
                         "nomad: denying request from unidentified/unlisted identity"
                     );
-                    return RequestOutcome::Drop;
+                    return RequestOutcome::Reply(NOTALLOWED_PAGE.as_bytes().to_vec());
                 }
             }
         }
@@ -50,14 +66,17 @@ pub fn build_request_handler(
         let entry = {
             let guard = match index.read() {
                 Ok(g) => g,
-                Err(_) => return RequestOutcome::Drop,
+                Err(_) => {
+                    tracing::error!("nomad: page index lock poisoned");
+                    return RequestOutcome::Reply(UNAVAILABLE_PAGE.as_bytes().to_vec());
+                }
             };
             guard.get(&path_hash).cloned()
         };
 
         let Some(entry) = entry else {
             tracing::warn!(path_hash = hex::encode(path_hash), "nomad: unknown path");
-            return RequestOutcome::Drop;
+            return RequestOutcome::Reply(NOTFOUND_PAGE.as_bytes().to_vec());
         };
 
         let bytes = if let Content::Script(script_path) = &entry.content {
@@ -74,7 +93,7 @@ pub fn build_request_handler(
                 Some(bytes) => bytes,
                 None => {
                     tracing::warn!(path = %entry.request_path, "nomad: failed to read content");
-                    return RequestOutcome::Drop;
+                    return RequestOutcome::Reply(UNAVAILABLE_PAGE.as_bytes().to_vec());
                 }
             }
         };

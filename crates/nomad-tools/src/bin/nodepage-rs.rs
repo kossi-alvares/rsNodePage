@@ -14,6 +14,13 @@ use rns_identity::identity::Identity;
 use rns_runtime::link_manager::LinkManager;
 use rns_transport::messages::TransportMessage;
 
+/// How long in-flight resource transfers get to finish after a shutdown
+/// signal before peers are torn down anyway.
+const LINK_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Hard cap on waiting for the link manager's drain, so a wedged transfer
+/// can't stop the process from exiting.
+const LINK_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub fn resolve_config_dirs(config: Option<&str>, rnsconfig: Option<&str>) -> (PathBuf, PathBuf) {
     let config_dir = match config {
         Some(dir) => PathBuf::from(dir),
@@ -113,14 +120,20 @@ async fn main() {
     );
 
     // --- Bring up the Reticulum runtime (interfaces, transport actor) ---
+    // Shutdown runs in three ordered stages, because the link manager needs a
+    // live transport to send its teardowns: the signal trips `signal_shutdown`,
+    // which drains links via `link_shutdown`, and only then is `shutdown`
+    // (the Reticulum runtime's own) tripped to stop the transport. Sharing one
+    // signal races the transport's teardown against the link drain, and the
+    // transport usually wins — closing the link manager's event channel before
+    // any teardown reaches the wire.
+    let signal_shutdown = rns_runtime::lifecycle::ShutdownSignal::new();
+    let link_shutdown = rns_runtime::lifecycle::ShutdownSignal::new();
     let shutdown = rns_runtime::lifecycle::ShutdownSignal::new();
-    let shutdown_for_signal = shutdown.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            tracing::info!("shutting down");
-            shutdown_for_signal.trigger();
-        }
-    });
+    // Handles SIGINT *and* SIGTERM — the latter is what `systemctl stop` and
+    // container runtimes send, and registers synchronously so there's no
+    // startup window where a signal falls through to the default disposition.
+    let _signal_rx = rns_runtime::lifecycle::install_signal_handlers(signal_shutdown.clone());
 
     let rns_config_dir_str = rns_config_dir.to_string_lossy().to_string();
     let is_foreground = Arc::new(AtomicBool::new(true));
@@ -176,8 +189,14 @@ async fn main() {
         link_identities,
     ));
 
-    tokio::spawn(async move {
-        link_mgr.run().await;
+    // Shutdown-aware so in-flight transfers get a chance to finish and peers
+    // receive an explicit LinkClose, rather than the task being aborted when
+    // the runtime drops and leaving them to time out in silence.
+    let link_mgr_shutdown = link_shutdown.clone();
+    let link_mgr_done = tokio::spawn(async move {
+        link_mgr
+            .run_until_shutdown(link_mgr_shutdown, LINK_DRAIN_GRACE)
+            .await;
     });
 
     // --- Periodic rescan so new/edited pages show up without a restart ---
@@ -234,8 +253,22 @@ async fn main() {
         index.read().map(|g| g.len()).unwrap_or(0)
     );
 
-    // Block until Ctrl-C (the signal handler above triggers `shutdown`).
-    shutdown.wait().await;
+    // Block until SIGINT/SIGTERM.
+    signal_shutdown.wait().await;
+    tracing::info!("shutting down");
+
+    // Stage 1: drain in-flight transfers and send teardowns, while the
+    // transport is still up to carry them.
+    link_shutdown.trigger();
+    if tokio::time::timeout(LINK_SHUTDOWN_TIMEOUT, link_mgr_done)
+        .await
+        .is_err()
+    {
+        tracing::warn!("link manager did not finish draining before timeout");
+    }
+
+    // Stage 2: now stop the Reticulum runtime itself.
+    shutdown.trigger();
     tracing::info!("stopped");
 }
 
