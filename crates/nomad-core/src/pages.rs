@@ -64,8 +64,17 @@ impl PageIndex {
 
                 // `clock.mu.rhai` is served at `/page/clock.mu`, executed on
                 // every request instead of read verbatim.
+                //
+                // Stripping can leave a bare name -- `panic.rhai` would give
+                // `/page/panic` -- and NomadNet always serves a page under its
+                // real filename, extension included, so an extensionless path
+                // is something no client expects and none will read as Micron.
+                // A page script emits Micron, so that is the extension to use.
                 let (display_name, content) = match name.strip_suffix(".rhai") {
-                    Some(stripped) => (stripped.to_string(), Content::Script(item.path())),
+                    Some(stripped) if stripped.contains('.') => {
+                        (stripped.to_string(), Content::Script(item.path()))
+                    }
+                    Some(stripped) => (format!("{stripped}.mu"), Content::Script(item.path())),
                     None => (name.clone(), Content::File(item.path())),
                 };
 
@@ -146,5 +155,61 @@ pub fn read_content(content: &Content) -> Option<Vec<u8>> {
         Content::File(path) => std::fs::read(path).ok(),
         Content::Generated(bytes) => Some(bytes.clone()),
         Content::Script(_) => None,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan_in(pages: &[(&str, &str)]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nomad-pages-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (p, f) = (dir.join("pages"), dir.join("files"));
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::create_dir_all(&f).unwrap();
+        for (name, body) in pages {
+            std::fs::write(p.join(name), body).unwrap();
+        }
+        let idx = PageIndex::scan(&p, &f);
+        let mut v: Vec<String> = idx.entries.values().map(|e| e.request_path.clone()).collect();
+        v.sort();
+        std::fs::remove_dir_all(&dir).ok();
+        v
+    }
+
+    /// NomadNet serves a page under its real filename, extension and all, and
+    /// clients decide how to render from that extension. A script whose name
+    /// carries no inner extension must therefore still land on a `.mu` path
+    /// rather than a bare one, since what it emits is Micron.
+    #[test]
+    fn script_pages_are_served_under_a_micron_path() {
+        let paths = scan_in(&[
+            ("clock.mu.rhai", ">Clock\n"),
+            ("panic.rhai", ">Panic\n"),
+            ("static.mu", ">Static\n"),
+        ]);
+        assert!(paths.contains(&"/page/clock.mu".to_string()), "{paths:?}");
+        assert!(paths.contains(&"/page/panic.mu".to_string()), "{paths:?}");
+        assert!(paths.contains(&"/page/static.mu".to_string()), "{paths:?}");
+        assert!(
+            !paths.iter().any(|p| p == "/page/panic"),
+            "extensionless script path survived: {paths:?}"
+        );
+    }
+
+    /// An inner extension that is not `.mu` is the operator's choice and is
+    /// left as written.
+    #[test]
+    fn a_scripts_own_extension_is_preserved() {
+        let paths = scan_in(&[("data.json.rhai", "{}\n")]);
+        assert!(paths.contains(&"/page/data.json".to_string()), "{paths:?}");
     }
 }
