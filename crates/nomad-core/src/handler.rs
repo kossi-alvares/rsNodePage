@@ -9,10 +9,13 @@ use rns_runtime::link_manager::RequestOutcome;
 use crate::pages::{Content, PageIndex, read_content};
 use crate::script;
 
-/// Below this size a response is sent as a single reply packet; at or above
-/// it we hand it to the resource transfer path so it gets chunked. Matches
-/// `rns_wire::constants::ENCRYPTED_MDU` (431 bytes) with a small safety
-/// margin for the request/response msgpack envelope itself.
+/// Below this size a *page* response is sent as a single reply packet; at or
+/// above it we hand it to the resource transfer path so it gets chunked.
+/// Matches `rns_wire::constants::ENCRYPTED_MDU` (431 bytes) with a small
+/// safety margin for the request/response msgpack envelope itself.
+///
+/// Files never take the inline path regardless of size -- see the size check
+/// below.
 const INLINE_REPLY_LIMIT: usize = 380;
 
 /// Micron page returned when the allow-list rejects a requester. Wording and
@@ -100,7 +103,17 @@ pub fn build_request_handler(
 
         tracing::info!(path = %entry.request_path, bytes = bytes.len(), "nomad: serving request");
 
-        if bytes.len() < INLINE_REPLY_LIMIT {
+        // Files never take the inline path, regardless of size: NomadNet's
+        // own serve_file (Node.py) always returns an open file handle, which
+        // Link.handle_request forwards as a Resource unconditionally. Real
+        // clients dispatch how they interpret a response resource on
+        // whether it carries metadata, and only a file response ever does --
+        // an inlined small file would arrive with no metadata and no
+        // resource wrapper for a client to recognise it by, which is exactly
+        // what made even a 49-byte file fail against a real client. Pages
+        // (serve_page) really do use the inline path when small, so only
+        // files are pinned to the resource path here.
+        if bytes.len() < INLINE_REPLY_LIMIT && !entry.is_file {
             RequestOutcome::Reply(bytes)
         } else {
             let metadata = entry.is_file.then(|| {
@@ -122,6 +135,80 @@ pub fn build_request_handler(
                 metadata,
                 auto_compress: true,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pages::Entry;
+    use std::sync::Mutex;
+
+    fn handler_for(entries: Vec<Entry>) -> impl Fn([u8; 16], [u8; 16], Vec<u8>) -> RequestOutcome {
+        let index = Arc::new(RwLock::new(PageIndex::from_entries(entries)));
+        build_request_handler(index, Vec::new(), Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    fn path_hash(path: &str) -> [u8; 16] {
+        rns_crypto::sha::truncated_hash(path.as_bytes())
+    }
+
+    /// NomadNet's `serve_file` always returns an open file handle, which
+    /// `Link.handle_request` always forwards as a Resource -- never a single
+    /// inline packet, no matter how small the file is. A file inlined here
+    /// arrives at a real client with no metadata and no resource wrapper to
+    /// recognise it by, which is what made even a 49-byte file fail.
+    #[test]
+    fn small_file_still_goes_through_the_resource_path() {
+        let handler = handler_for(vec![Entry {
+            request_path: "/file/readme.txt".to_string(),
+            content: Content::Generated(b"tiny file, well under the inline limit".to_vec()),
+            is_file: true,
+        }]);
+
+        let outcome = handler([0; 16], path_hash("/file/readme.txt"), Vec::new());
+        assert!(
+            matches!(outcome, RequestOutcome::ReplyWithResource { .. }),
+            "small file must not take the inline Reply path: {outcome:?}"
+        );
+    }
+
+    /// The size split is real, not just removed: a small *page* (no
+    /// `is_file`) is exactly what NomadNet's `serve_page` returns for the
+    /// inline path, and Python only ever wraps a page in a Resource once it
+    /// no longer fits a single packet.
+    #[test]
+    fn small_page_still_uses_the_inline_path() {
+        let handler = handler_for(vec![Entry {
+            request_path: "/page/index.mu".to_string(),
+            content: Content::Generated(b">Small page\n".to_vec()),
+            is_file: false,
+        }]);
+
+        let outcome = handler([0; 16], path_hash("/page/index.mu"), Vec::new());
+        assert!(
+            matches!(outcome, RequestOutcome::Reply(_)),
+            "small page should still use the inline path: {outcome:?}"
+        );
+    }
+
+    /// A large file still carries metadata through the resource path --
+    /// this fix must not disturb that, only the size gate.
+    #[test]
+    fn large_file_carries_metadata() {
+        let handler = handler_for(vec![Entry {
+            request_path: "/file/big.bin".to_string(),
+            content: Content::Generated(vec![0u8; INLINE_REPLY_LIMIT + 1]),
+            is_file: true,
+        }]);
+
+        let outcome = handler([0; 16], path_hash("/file/big.bin"), Vec::new());
+        match outcome {
+            RequestOutcome::ReplyWithResource { metadata, .. } => {
+                assert!(metadata.is_some(), "file response must carry metadata");
+            }
+            other => panic!("expected ReplyWithResource: {other:?}"),
         }
     }
 }

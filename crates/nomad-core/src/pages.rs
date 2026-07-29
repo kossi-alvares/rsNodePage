@@ -46,6 +46,19 @@ impl PageIndex {
         self.entries.is_empty()
     }
 
+    /// Builds an index directly from entries, keyed the same way `scan`
+    /// keys them. For tests elsewhere in the crate that need a `PageIndex`
+    /// without touching disk -- pair with `Content::Generated`.
+    #[cfg(test)]
+    pub(crate) fn from_entries(entries: Vec<Entry>) -> Self {
+        Self {
+            entries: entries
+                .into_iter()
+                .map(|entry| (truncated_hash(entry.request_path.as_bytes()), entry))
+                .collect(),
+        }
+    }
+
     /// Rebuilds the index by scanning `pages_dir` (served under `/page/`) and
     /// `files_dir` (served under `/file/`). Only top-level files are served —
     /// no recursion into subdirectories in this minimal implementation.
